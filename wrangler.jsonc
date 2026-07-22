@@ -1,0 +1,82 @@
+{
+  // MailFlare — Cloudflare Workers config
+  // Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mailflare",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-01",
+  // nodejs_compat: needed for some crypto/buffer helpers; connect() comes from
+  // "cloudflare:sockets" and needs no flag.
+  "compatibility_flags": ["nodejs_compat"],
+
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+
+  // Non-secret config for presigned R2 uploads. Secrets (R2_ACCESS_KEY_ID,
+  // R2_SECRET_ACCESS_KEY, ENCRYPTION_KEY) go via `wrangler secret put`.
+  "vars": {
+    "R2_ACCOUNT_ID": "604e49d077c7b941efc6a67fb883ac04",
+    "R2_BUCKET": "mailflare-attachments"
+  },
+
+  // Cleanup cron: purge expired jobs (120d) + orphaned R2 objects.
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
+
+  // ── D1: source of truth (accounts, jobs, templates metadata) ──
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "mailflare",
+      "database_id": "5a102f85-5038-4247-a38b-eeb9cd078fc0",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // ── KV: read-through cache for compiled templates (versioned keys) ──
+  "kv_namespaces": [
+    {
+      "binding": "TEMPLATES_KV",
+      "id": "4007bea9c46d45caafc1474cf6a496cf"
+    }
+  ],
+
+  // ── R2: attachment + download-file storage ──
+  "r2_buckets": [
+    {
+      "binding": "ATTACHMENTS",
+      "bucket_name": "mailflare-attachments"
+    }
+  ],
+
+  // ── Queues: producer (API) + consumer (sender) in the same Worker ──
+  "queues": {
+    "producers": [
+      {
+        "binding": "SEND_QUEUE",
+        "queue": "mailflare-send"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "mailflare-send",
+        "max_batch_size": 25,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        // Global SMTP parallelism = max_concurrency x SMTP_CONCURRENCY (src/index.ts).
+        // Each warm session pushes ~2 msg/s, so 2 x 2 = 4 sessions ~= 8 msg/s,
+        // inside Resend's 10 req/s team cap. Raising either without raising the
+        // provider limit produces 429s under sustained load.
+        "max_concurrency": 2,
+        "dead_letter_queue": "mailflare-dlq"
+      }
+    ]
+  }
+
+  // Secrets (set via `wrangler secret put`, never committed):
+  //   ENCRYPTION_KEY  — 32-byte base64 key for AES-GCM of SMTP passwords
+  //   (see .dev.vars.example for local dev)
+}

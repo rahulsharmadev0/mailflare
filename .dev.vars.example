@@ -1,0 +1,7 @@
+# Copy to .dev.vars for local dev (git-ignored). In production use `wrangler secret put`.
+# 32-byte key, base64-encoded. Generate: openssl rand -base64 32
+ENCRYPTION_KEY="REPLACE_WITH_BASE64_32_BYTE_KEY"
+
+# R2 S3-API token (Dashboard → R2 → Manage API Tokens) for presigned uploads.
+R2_ACCESS_KEY_ID="REPLACE"
+R2_SECRET_ACCESS_KEY="REPLACE"
