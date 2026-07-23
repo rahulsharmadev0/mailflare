@@ -21,7 +21,7 @@ attachments and asynchronous delivery.
 | Primary UI | React 19 admin dashboard + playground | None — API only |
 | Deployment targets | Docker (single image), Cloudflare Workers, Railway | Cloudflare Workers only |
 | License | MIT | (this repo) |
-| Maturity | Published image on GHCR, docs site, sponsors | Pre-production; steps 2–7 implemented, hardening pending |
+| Maturity | Published image on GHCR, docs site, sponsors | Pre-production; core + abuse controls + multi-recipient done, SMTP integration tests pending |
 
 ---
 
@@ -64,9 +64,9 @@ attachments and asynchronous delivery.
 | Plain-text fallback | ✅ | ✅ (`text` and/or `html`) |
 | Attachments | ✅ up to Cloudflare's 5 MiB message cap | ✅ 10 files / 7 MB base64, streamed from R2 |
 | Large-file delivery | ❌ | ✅ `POST /downloads` → presigned link up to 5 GiB, 7-day URL |
-| Batch / multi-recipient | ✅ up to 50 addresses per request | ❌ one recipient per call |
-| Idempotency | ✅ `Idempotency-Key` header | ✅ `jobId` state machine (survives at-least-once queue redelivery) |
-| Rate limiting | ✅ 100 req/min per key, `X-RateLimit-*` headers | ⚠️ designed (C5), **not yet implemented** |
+| Batch / multi-recipient | ✅ up to 50 addresses per request | ✅ To/Cc/Bcc, up to 50 combined per message |
+| Idempotency | ✅ `Idempotency-Key` header | ✅ `Idempotency-Key` header **and** internal `jobId` state machine (survives at-least-once queue redelivery) |
+| Rate limiting | ✅ 100 req/min per key, `X-RateLimit-*` headers | ✅ burst (60/min per account, 10/min per IP) + durable daily quota |
 | Send history / logs | ✅ recipient, sender, template, key, CF message ID, error | ✅ `jobs` table (120-day retention), SMTP response + outcome |
 | Domain management UI | ✅ DKIM + return-path DNS + verification status | ❌ (no domains — you authenticate to SMTP) |
 | Test mailbox / sandbox | ✅ built-in test mailbox, `eftest_` keys | ❌ |
@@ -82,9 +82,9 @@ attachments and asynchronous delivery.
 |---|---|---|
 | Client credential | Scoped bearer token (`eflive_…`, `eftest_…`) | Bearer token `mf_live_…`, SHA-256 hashed at rest + display prefix |
 | Root secret | Cloudflare API token held server-side, never exposed to apps | The user's **SMTP password**, AES-256-GCM encrypted in D1 |
-| Token recovery | Issue a new key from the dashboard | `POST /token` with SMTP credentials (credential oracle — rate limiting required) |
+| Token recovery | Issue a new key from the dashboard | `POST /token` with SMTP credentials (credential oracle — rate-limited 10/min per IP) |
 | Sender spoofing control | Cloudflare verifies the domain (DKIM/SPF/DMARC) | `from` pinned to the registered `from_address` |
-| Header injection defence | Handled upstream by Cloudflare's API | Explicit CR/LF + control-char rejection on `to`/`from`/`subject` |
+| Header injection defence | Handled upstream by Cloudflare's API | Explicit CR/LF + control-char rejection on every recipient, `from`, and `subject` |
 | Multi-tenancy | Single-tenant per deployment (self-hosted) | Multi-tenant by design; all KV/R2 keys scoped by `accountId` |
 | Biggest risk | A compromised deployment leaks scoped keys | A DB/key compromise exposes real mailbox credentials |
 
@@ -96,8 +96,8 @@ attachments and asynchronous delivery.
 |---|---|---|
 | Message size | Inherits Cloudflare: 5 MiB (25 MiB to verified destinations) | ~7 MB base64 attachments; body 32 KB literal / 100 KB template |
 | Attachments per email | Bounded by message size | 10 |
-| Recipients per request | 50 | 1 |
-| Rate limit | 100 req/min per API key | Not implemented yet (planned per-IP + per-token + daily quota) |
+| Recipients per request | 50 | 50 combined (To + Cc + Bcc) |
+| Rate limit | 100 req/min per API key | 60/min per account + 10/min per IP (register/token) + daily quota (default 500) |
 | Request body | Not documented | 256 KB |
 | Variables payload | Not documented | 64 KB serialized (queue message cap is 128 KB) |
 | Retention | Full history in SQLite (unbounded) | Jobs 120 days; attachments deleted on send; orphan uploads ~2 days |
@@ -138,7 +138,7 @@ attachments and asynchronous delivery.
 |---|---|
 | Want a dashboard, logs UI, and 50 ready-made templates today | **EmailFlare** |
 | Want Cloudflare to manage IP reputation and DKIM for you | **EmailFlare** |
-| Need multi-recipient batch sends and scoped test/live keys | **EmailFlare** |
+| Need scoped test/live API keys and a built-in test mailbox | **EmailFlare** |
 | Want to run outside Cloudflare (Docker/Railway) | **EmailFlare** |
 | Must send through an existing SMTP relay (corporate, SES, Gmail) | **MailFlare** |
 | Ship multi-MB attachments or 5 GiB download links | **MailFlare** |
@@ -156,9 +156,9 @@ multi-tenancy on top of Cloudflare-managed deliverability.
 
 | Gap | Status |
 |---|---|
-| Rate limiting + per-token quotas | Designed (PLAN C5), not implemented |
 | Register-time SMTP `AUTH` verification | `verifySmtp()` hook pending |
 | R2 bucket CORS + lifecycle rules | Must be applied at provision time |
 | SMTP state-machine integration tests | TODO (mock + live server) |
+| Multiple scoped API keys per account | One token per account today (multi-key deferred) |
 | Any UI | Not planned |
-| Batch recipients, webhooks, bounce/open tracking | Out of scope |
+| Webhooks, bounce/open tracking, inbound routing | Out of scope |

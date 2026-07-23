@@ -29,7 +29,7 @@ MailFlare is *orchestration around a transport*.
 | Requires a Cloudflare-verified domain | ✅ yes (DKIM/return-path DNS) | ❌ no — just SMTP credentials |
 | Cost model | Workers Paid + per-message (packaging still being finalised); 3,000 emails/month included per account | Workers Paid (Queues) + D1/KV/R2 usage + whatever your SMTP provider charges |
 | Free path | Sending to **verified destination addresses** is free on all plans | Free if your SMTP provider is free (e.g. Gmail app password) |
-| Status | Beta | Pre-production (hardening pending) |
+| Status | Beta | Pre-production (SMTP integration tests pending) |
 
 ---
 
@@ -41,17 +41,18 @@ MailFlare is *orchestration around a transport*.
 | Deliverability engineering (IP pools, reputation, throttling) | ✅ managed | ❌ inherited from your SMTP host |
 | DKIM / SPF / DMARC setup | ✅ guided, dashboard-verified | ❌ your SMTP provider's problem |
 | HTML + plain text | ✅ | ✅ |
-| cc / bcc / replyTo | ✅ | ❌ (single `to`, no cc/bcc) |
-| Multiple recipients | ✅ up to 50 combined | ❌ 1 per call |
+| cc / bcc | ✅ | ✅ Cc + Bcc (Bcc never emitted in headers) |
+| replyTo | ✅ | ❌ (not yet) |
+| Multiple recipients | ✅ up to 50 combined | ✅ up to 50 combined (To + Cc + Bcc) |
 | Attachments | ✅ within the 5 MiB message cap, incl. inline `content-id` | ✅ 10 files / ~7 MB base64, streamed from R2 |
 | Large files (GB scale) | ❌ | ✅ `POST /downloads` → presigned link, up to 5 GiB, 7-day validity |
 | Templates | ❌ bring your own HTML string | ✅ versioned, validated, KV-cached, `{{var}}` / `{{{raw}}}` |
 | Queueing + retries | ❌ you build it (Workers + Queues yourself) | ✅ Queues + DLQ + error classification (4xx retry, 5xx fail) |
-| Idempotency across retries | ❌ your responsibility | ✅ D1 job state machine (`queued → sending → sent`) |
-| Job history / audit | Analytics + alerts in the dashboard | ✅ `jobs` table, 120-day retention, SMTP response recorded |
+| Idempotency across retries | ❌ your responsibility | ✅ `Idempotency-Key` header + D1 job state machine (`queued → sending → sent`) |
+| Job status / history API | Analytics + alerts in the dashboard | ✅ `GET /jobs/:id` + `GET /jobs`, `jobs` table, 120-day retention |
 | Multi-tenant API keys for your own users | ❌ (Cloudflare API tokens, not end-user tokens) | ✅ per-account `mf_live_…` tokens, account-scoped KV/R2 keys |
 | Inbound email (Email Routing) | ✅ (separate, GA, free) | ❌ |
-| Rate limiting for *your* callers | ❌ | ⚠️ designed, not yet implemented |
+| Rate limiting for *your* callers | ❌ | ✅ burst (per account + per IP) + durable daily quota |
 
 ---
 
@@ -62,14 +63,14 @@ MailFlare is *orchestration around a transport*.
 | Message size | 5 MiB (25 MiB to verified destinations) | ~7 MB combined base64 attachments |
 | Header size | 16 KB total custom headers | Not separately capped |
 | Subject | 998 chars (RFC 5322) | No control chars; UTF-8 OK |
-| Recipients per message | 50 across `to`/`cc`/`bcc` | 1 |
+| Recipients per message | 50 across `to`/`cc`/`bcc` | 50 combined across `to`/`cc`/`bcc` |
 | Attachments per message | Bounded by message size | 10 |
 | Domains per zone | 30 (Routing + Sending combined) | N/A |
-| Daily send quota | Conservative on new accounts, scales with reputation | Whatever your SMTP provider allows |
+| Daily send quota | Conservative on new accounts, scales with reputation | `accounts.daily_quota` (default 500) + your SMTP provider's own cap |
 | Request body | N/A | 256 KB |
 | Variables payload | N/A | 64 KB serialized (Queue message cap 128 KB) |
 | Large file ceiling | — | 5 GiB via `/downloads` |
-| Rate limit | Account-level, reputation-driven | Not implemented yet |
+| Rate limit | Account-level, reputation-driven | 60/min per account, 10/min per IP (register/token) |
 
 ---
 
@@ -104,8 +105,9 @@ MailFlare is *orchestration around a transport*.
 |---|---|---|
 | Deliverability | ✅ managed IP reputation, DKIM tooling | |
 | Time to integrate | ✅ one binding, five lines | |
-| cc/bcc, batch recipients | ✅ | |
+| `reply-to` header | ✅ | (not yet in MailFlare) |
 | Inbound email | ✅ (Email Routing) | |
+| Multi-recipient (To/Cc/Bcc) | ✅ | ✅ up to 50 combined |
 | Attachment size / large files | | ✅ 5 GiB download links, R2 streaming |
 | Templating with versions + validation | | ✅ |
 | Durable async delivery + audit trail | | ✅ |
@@ -113,7 +115,7 @@ MailFlare is *orchestration around a transport*.
 | Using an existing/corporate SMTP relay | | ✅ |
 | No domain verification needed | | ✅ |
 | Vendor independence of transport | | ✅ (swap SMTP host any time) |
-| Production readiness today | ✅ (beta, but Cloudflare-run) | ⚠️ hardening pending |
+| Production readiness today | ✅ (beta, but Cloudflare-run) | ⚠️ SMTP integration tests + register-time verify pending |
 
 ---
 
@@ -146,5 +148,5 @@ and `/downloads` links remain the escape hatch for anything larger.
 | Beta status | Email Sending is beta; limits, pricing packaging, and API surface may change |
 | Pricing | 3,000 emails/month included per account; per-message charging is still being finalised, with notice before billing starts |
 | Free tier nuance | Sending to *verified destination addresses* is free on all plans; sending to arbitrary recipients needs Workers Paid |
-| MailFlare gaps | Rate limiting, register-time SMTP `AUTH` verification, R2 CORS/lifecycle rules, and SMTP integration tests are still outstanding |
+| MailFlare gaps | Register-time SMTP `AUTH` verification, R2 CORS/lifecycle rules, and SMTP integration tests are still outstanding (rate limiting, quota, multi-recipient, and the job-status API are done) |
 | Port 25 | Blocked on Workers — MailFlare's SMTP client only supports 587/STARTTLS and 465/TLS |

@@ -232,12 +232,18 @@ AES-256-GCM for stored SMTP passwords; SHA-256-hashed tokens with a display pref
 7. [x] Cleanup cron (`scheduled()`) — R2 lifecycle rules still to add at provision time (README).
 8. [x] Rate limiting + quotas + DLQ alerting — `src/lib/ratelimit.ts`, `ratelimits` bindings in
    `wrangler.jsonc`, `accounts.daily_quota` (migration 0002). DLQ configured; depth alerting TODO.
-9. Tests: template engine (verified), SigV4 (cross-checked vs node:crypto), MIME wrap
-   (verified). TODO: SMTP state machine vs. mock server, idempotency/replay in vitest.
+9. [x] Developer-facing API — `GET /health`; job status/history (`GET /jobs/:id`, `GET /jobs`,
+   `src/routes/jobs.ts`); `Idempotency-Key` on `/send` (migration 0002); template list + preview +
+   `?include=html` (`src/routes/templates.ts`, `src/lib/template-store.ts`); multi-recipient
+   To/Cc/Bcc with best-effort partial delivery (migration 0003, `src/smtp/*`).
+10. Tests: template engine (verified), SigV4 (cross-checked vs node:crypto), MIME wrap +
+    Bcc-privacy + best-effort truth table (verified). TODO: SMTP state machine vs. mock server and
+    the full replay/rate-limit suite in vitest.
 
-Status: steps 2–8 implemented. `tsc --noEmit` clean; `wrangler deploy --dry-run` bundles with all
+Status: steps 2–9 implemented. `tsc --noEmit` clean; `wrangler deploy --dry-run` bundles with all
 bindings + `cloudflare:sockets` resolved. SigV4 signature verified against an independent
-implementation; base64/MIME wrapping verified. Rate limiting, quotas, `GET /jobs`, `GET /health`,
-and `Idempotency-Key` verified end-to-end against `wrangler dev`. Remaining before prod:
-register-time SMTP verification (`verifySmtp()` hook), R2 bucket CORS + lifecycle rules, DLQ-depth
-alerting, and the SMTP integration tests.
+implementation; base64/MIME wrapping, Bcc-privacy, and best-effort semantics verified. Rate
+limiting, quotas, `GET /jobs`, `GET /health`, `Idempotency-Key`, and multi-recipient send verified
+end-to-end against `wrangler dev`. Remaining before prod: register-time SMTP verification
+(`verifySmtp()` hook), R2 bucket CORS + lifecycle rules, DLQ-depth alerting, and the SMTP
+integration tests.

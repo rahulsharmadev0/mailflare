@@ -21,18 +21,21 @@ MailFlare shapes come from [API.md](../API.md).
 | Send | `POST /client/v4/accounts/{account_id}/email/sending/send` | `POST /v1/send` | `POST /send` |
 | Send (native) | `env.EMAIL.send({...})` binding | — | — |
 | Send (SMTP) | authenticated SMTP endpoint | — | — |
-| Health | — | `GET /health` | — |
+| Health | — | `GET /health` | `GET /health` |
 | Register identity | — (Cloudflare dashboard) | — (admin UI) | `POST /register` |
 | Rotate credentials | — | — (admin UI) | `POST /token` |
 | Delete account | — | — | `DELETE /account` |
 | Create template | — | `POST /api/templates` (admin) | `PUT /templates/:id` |
-| Read template | — | `GET /api/templates/:idOrSlug` (admin) | `GET /templates/:id` |
+| Read template | — | `GET /api/templates/:idOrSlug` (admin) | `GET /templates/:id` (`?include=html`) |
+| List templates | — | `GET /api/templates` (admin) | `GET /templates` |
 | Delete template | — | `DELETE /api/templates/:id` (admin) | `DELETE /templates/:id` |
-| Preview template | — | `POST /api/templates/:id/preview` (admin) | — |
+| Preview template | — | `POST /api/templates/:id/preview` (admin) | `POST /templates/:id/preview` |
+| Job status | — | (logs UI) | `GET /jobs/:id` |
+| Job history | — | `GET /api/logs` (admin) | `GET /jobs` |
 | Attachment upload | inline in the send body | inline in the send body | `POST /uploads` (presigned R2) |
 | Large-file link | — | — | `POST /downloads` (presigned, 5 GiB) |
 
-**Total public routes:** Cloudflare **1** · EmailFlare **1** (+ health) · MailFlare **8**
+**Total public routes:** Cloudflare **1** · EmailFlare **1** (+ health) · MailFlare **14**
 
 ### Admin API (EmailFlare only — session-cookie protected, `/api/*`)
 
@@ -98,7 +101,9 @@ await env.EMAIL.send({
 
 ```json
 {
-  "to": "user@example.com",
+  "to": ["user@example.com", "team@example.com"],
+  "cc": ["manager@example.com"],
+  "bcc": ["archive@example.com"],
   "subject": "Welcome",
   "templateId": "welcome",
   "templateVersion": 3,
@@ -109,10 +114,10 @@ await env.EMAIL.send({
 
 | Field | **Cloudflare** | **EmailFlare** | **MailFlare** |
 |---|---|---|---|
-| `to` | string or array, ≤ 50 | string or array, ≤ 50 | single string only |
+| `to` | string or array, ≤ 50 | string or array, ≤ 50 | string or array, ≤ 50 combined |
 | `from` | required | required (Zod `.email()`) | optional; must equal registered `from_address` |
 | `fromName` / display name | via `from` object | ✅ `fromName` | ❌ |
-| `cc` / `bcc` | ✅ | ❌ | ❌ |
+| `cc` / `bcc` | ✅ | ❌ | ✅ (Bcc never emitted in headers) |
 | `replyTo` | ✅ | ✅ | ❌ |
 | `subject` | required | optional (falls back to template subject) | required |
 | `html` / `text` | ✅ | ✅ | ✅ (≤ 32 KB each) |
@@ -169,10 +174,10 @@ Terminal outcome is **not** in the response — it lands in the `jobs` row
 | Response trait | **Cloudflare** | **EmailFlare** | **MailFlare** |
 |---|---|---|---|
 | Message ID returned | ✅ per recipient | ✅ `cfId` | ❌ (`jobId` only) |
-| Bounce classification | ✅ `permanent_bounces` vs `queued` | ❌ collapsed to `error` string | ❌ (classified internally) |
-| Partial success signal | ✅ arrays | ⚠️ mixed array, still `200` | N/A (1 recipient) |
-| Idempotent replay marker | ❌ | ✅ `cached: true` | ✅ implicit (same `jobId`, no re-send) |
-| Knowing it actually sent | ✅ in the response | ✅ in the response | ❌ requires out-of-band lookup |
+| Bounce classification | ✅ `permanent_bounces` vs `queued` | ❌ collapsed to `error` string | ✅ `failed_recipients` on the job (best-effort) |
+| Partial success signal | ✅ arrays | ⚠️ mixed array, still `200` | ✅ `failed_recipients[]`, job stays `sent` |
+| Idempotent replay marker | ❌ | ✅ `cached: true` | ✅ `idempotent_replay: true` (via `Idempotency-Key`) |
+| Knowing it actually sent | ✅ in the response | ✅ in the response | ✅ poll `GET /jobs/:id` for the outcome |
 
 ---
 
@@ -186,7 +191,7 @@ Terminal outcome is **not** in the response — it lands in the `jobs` row
 | 401 | `10101 … authentication.unauthorized` | `{"error":"Missing API key"}` / `Invalid or revoked API key` | `{"error":"UNAUTHORIZED", …}` |
 | 403 | plan/domain errors | `{"error":"API key not authorized for this domain"}` | — |
 | 404 | — | `{"error":"Template not found"}` | `{"error":"NOT_FOUND", …}` |
-| 429 | account-level | `{"error":"Rate limit exceeded"}` | `{"error":"RATE_LIMITED", …}` *(not implemented yet)* |
+| 429 | account-level | `{"error":"Rate limit exceeded"}` | `{"error":"RATE_LIMITED", …}` (burst + daily quota) |
 | 5xx | Cloudflare codes | `{"error":"Internal server error"}` | `INTERNAL` / `SMTP_AUTH_FAILED` (502) |
 
 Two practical notes:
@@ -225,13 +230,13 @@ Scored for *building an app against it*, 1–5 (higher is better).
 | Local dev loop | 4 — `wrangler dev`, but DNS must be real | 5 — Docker + test mailbox + playground | 3 — `wrangler dev` + a real SMTP host |
 | Type safety for the caller | 5 — typed binding | 4 — Zod-validated, no published SDK | 3 — documented JSON, no SDK |
 | Error debuggability | 5 — numeric codes | 3 — prose strings | 4 — stable codes + `message` |
-| Knowing whether it sent | 5 — in the response | 5 — in the response | 2 — async, no status endpoint |
-| Templating ergonomics | 1 — none | 5 — 50 layouts, themes, preview, playground | 3 — versioned + validated, but write your own HTML |
-| Visibility / logs | 3 — dashboard analytics | 5 — logs UI + `GET /api/logs` | 2 — D1 table, query it yourself |
+| Knowing whether it sent | 5 — in the response | 5 — in the response | 4 — async, but `GET /jobs/:id` returns the outcome |
+| Templating ergonomics | 1 — none | 5 — 50 layouts, themes, preview, playground | 3 — versioned + validated + preview, but write your own HTML |
+| Visibility / logs | 3 — dashboard analytics | 5 — logs UI + `GET /api/logs` | 3 — `GET /jobs` with filters, but no UI |
 | Attachment ergonomics | 4 — inline in the body | 1 — unsupported | 3 — powerful, but client must base64 + 76-col wrap + presigned PUT |
 | Multi-tenant support | 1 — not the model | 3 — scoped keys, single tenant per deploy | 5 — per-account tokens, scoped storage |
 | Ops burden | 5 — none | 3 — one container + a CF token | 2 — D1 + KV + R2 + 2 queues + cron + secret |
-| **Total (of 55)** | **43** | **43** | **32** |
+| **Total (of 55)** | **43** | **43** | **35** |
 
 ---
 
@@ -249,14 +254,16 @@ prose, not codes, and it can't send attachments at all.
 
 **MailFlare is the least "easy" and knowingly so.**
 It trades DX for capability: async queue delivery with idempotency, R2-streamed multi-MB
-attachments, 5 GiB download links, versioned+validated templates, and true multi-tenancy through
-your own SMTP relay. Three of its rough edges are worth fixing if DX matters to you:
+attachments, 5 GiB download links, versioned+validated templates, multi-recipient To/Cc/Bcc, and
+true multi-tenancy through your own SMTP relay. Since the first draft of this doc, the job-status
+API (`GET /jobs/:id`, `GET /jobs`) and multi-recipient sends have shipped; the rough edges that
+remain if DX matters to you:
 
 | Rough edge | Fix |
 |---|---|
-| No way to check a job's outcome | Add `GET /jobs/:id` → `{ status, smtpResponse, attempts, updatedAt }` |
 | Client must hand-roll base64 + 76-col CRLF wrapping | Ship a tiny JS/Dart client that does the encode + presigned PUT in one call |
-| Single recipient, no `cc`/`bcc`/`replyTo`/`fromName` | Cheap additions that close most of the gap with the other two |
+| No `replyTo` / `fromName` | Cheap additions that close the last header-shape gap with the other two |
+| No SDK; JSON contract only | A typed client would lift type-safety and time-to-first-email |
 
 ### Pick by scenario
 
