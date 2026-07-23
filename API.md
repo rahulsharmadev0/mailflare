@@ -9,8 +9,24 @@ REST API for registering SMTP identities, managing HTML templates, and sending e
 |---|---|
 | Base URL | `https://<your-worker>.workers.dev` |
 | Content type | `application/json` (request & response) |
-| Auth | `Authorization: Bearer mf_live_...` (except `/register`, `/token`) |
+| Auth | `Authorization: Bearer mf_live_...` (except `/health`, `/register`, `/token`) |
 | Max request body | 256 KB |
+
+### Limits
+
+| Scope | Limit |
+|---|---|
+| `POST /send` burst | 60 requests / minute per account |
+| `POST /register`, `POST /token` burst | 10 requests / minute per client IP |
+| Daily sends | 500 per account per UTC day (`accounts.daily_quota`) |
+
+Exceeding any of these returns `429 RATE_LIMITED`; the quota message names the UTC reset time.
+Burst limits are enforced per Cloudflare location and are deliberately approximate — the daily
+quota is the exact one.
+
+### `GET /health`
+
+No auth. **200**: `{ "ok": true, "service": "mailflare", "ts": 1753142400000 }`
 
 **Error envelope** (all non-2xx responses):
 
@@ -122,9 +138,41 @@ every PUT creates version `n+1`. Body:
 | `DUPLICATE_VARIABLE` | warning |
 | `NO_VARIABLES` | warning |
 
-### `GET /templates/:id` — latest version metadata
+### `GET /templates` — list your templates
 
-Auth required. **200** (HTML itself is not returned):
+Auth required. Returns the **latest version of each template**, ordered by id.
+
+| Query param | Default | Notes |
+|---|---|---|
+| `limit` | 50 | Integer 1–200; outside that range → `400` |
+| `cursor` | — | Last `id` of the previous page (keyset pagination) |
+
+**200**:
+
+```json
+{
+  "templates": [
+    { "id": "invoice", "version": 1, "size_bytes": 23,
+      "declared_vars": ["amount"], "required_vars": [], "created_at": 1753142400000 },
+    { "id": "welcome", "version": 2, "size_bytes": 32,
+      "declared_vars": ["name"], "required_vars": ["name"], "created_at": 1753142400001 }
+  ],
+  "next_cursor": null
+}
+```
+
+`next_cursor` is `null` on the last page; otherwise pass it back as `?cursor=`.
+
+### `GET /templates/:id` — version metadata
+
+Auth required.
+
+| Query param | Notes |
+|---|---|
+| `version` | Positive integer; defaults to the latest version |
+| `include` | `html` adds the template source to the response |
+
+**200**:
 
 ```json
 {
@@ -132,6 +180,38 @@ Auth required. **200** (HTML itself is not returned):
   "declared_vars": ["name"], "required_vars": ["name"], "created_at": 1753142400000
 }
 ```
+
+With `?include=html&version=1` the response also carries `"html": "<h1>Hi {{name}}</h1>"`, so a
+client can fetch → edit → `PUT` a template it no longer holds the source for.
+
+### `POST /templates/:id/preview` — render without sending
+
+Auth required. Renders the template with the supplied variables and returns the HTML — nothing is
+queued and no email is sent.
+
+```json
+{ "variables": { "name": "Rahul" }, "version": 1 }
+```
+
+| Field | Required | Notes |
+|---|---|---|
+| `variables` | no | Same shape as `/send`; unknown names render as `""` |
+| `version` | no | Positive integer; defaults to the latest version |
+
+**200**:
+
+```json
+{
+  "id": "welcome",
+  "version": 2,
+  "html": "<h1>Hello &lt;b&gt;Rahul&lt;/b&gt;</h1>",
+  "missing_vars": []
+}
+```
+
+`missing_vars` lists the template's declared `required_vars` that were absent or empty in the
+request — use it to catch "Hi ," emails before queueing them. Escaping is identical to a real send:
+`{{name}}` is HTML-escaped, `{{{name}}}` is raw.
 
 ### `DELETE /templates/:id` — delete all versions
 
@@ -224,7 +304,7 @@ Stored under the `dl/` prefix, so the 2-day `att/` expiry rule does not apply.
 
 ### `POST /send` — queue an email
 
-Auth required. One recipient per call.
+Auth required. One email, delivered to one or many recipients across `to`/`cc`/`bcc`.
 
 The body comes from **either** a template (`templateId` + `variables`) **or** a
 literal body (`text` and/or `html`) — never both. `text` sends `text/plain`,
@@ -232,7 +312,9 @@ literal body (`text` and/or `html`) — never both. `text` sends `text/plain`,
 
 ```json
 {
-  "to": "user@example.com",
+  "to": ["user@example.com", "team@example.com"],
+  "cc": ["manager@example.com"],
+  "bcc": ["archive@example.com"],
   "subject": "Welcome!",
   "templateId": "welcome",
   "templateVersion": 3,
@@ -248,7 +330,9 @@ literal body (`text` and/or `html`) — never both. `text` sends `text/plain`,
 
 | Field | Required | Notes |
 |---|---|---|
-| `to` | yes | Single email address |
+| `to` | yes | One address (string) **or** an array; ≥ 1 required |
+| `cc` | no | Array of visible carbon-copy addresses |
+| `bcc` | no | Array of blind-copy addresses — delivered but **never shown in any header** |
 | `subject` | yes | No control characters; UTF-8 OK |
 | `templateId` | one of | Must belong to your account; excludes `text`/`html` |
 | `text` | one of | Literal plain-text body, ≤ 32 KB; excludes `templateId` |
@@ -262,14 +346,86 @@ literal body (`text` and/or `html`) — never both. `text` sends `text/plain`,
 Delivery mode is inferred: `attachments` present → MIME multipart with embedded files;
 else `downloadUrl` present → plain HTML with the link variable; else plain HTML.
 
+**Recipients.** `to` + `cc` + `bcc` combined must be ≤ **50** unique addresses (your SMTP
+provider's own limit is usually lower). Every address is syntax- and injection-checked; a CR/LF in
+any recipient is rejected. `to`/`cc` appear in the message headers; `bcc` recipients receive the
+mail but are never written into a header. An address that appears in more than one list is
+delivered once.
+
+**Partial delivery is best-effort.** If the SMTP server accepts at least one recipient, the message
+is sent and the job is `sent`; any addresses the server refused are recorded in the job's
+`failed_recipients`. The job is only `failed` when **every** recipient is rejected.
+
 **202**:
 
 ```json
 { "jobId": "uuid", "status": "queued" }
 ```
 
-Delivery is asynchronous. Transient SMTP failures retry up to 3 times; permanent
-failures (5xx) do not retry. Job status lifecycle: `queued → sending → sent | failed | dead`.
+Delivery is asynchronous — poll `GET /jobs/:id` for the outcome (including `failed_recipients`).
+Transient SMTP failures retry up to 3 times; permanent failures (5xx) do not retry. Job status
+lifecycle: `queued → sending → sent | failed | dead`.
+
+#### `Idempotency-Key` header (optional)
+
+Send a unique key (≤ 255 chars, no control characters) to make retries safe. If a job already
+exists for that key on your account, the original job is returned with **200** and no second email
+is queued:
+
+```json
+{ "jobId": "uuid", "status": "sent", "idempotent_replay": true }
+```
+
+Two concurrent requests with the same key resolve to one job — the loser of the race reads back
+the winner. Keys are scoped per account and retained for the life of the job row (120 days).
+
+---
+
+## Jobs
+
+Delivery is asynchronous, so these endpoints are how you learn what happened.
+
+### `GET /jobs/:id` — one job
+
+Auth required. **200**:
+
+```json
+{
+  "jobId": "uuid", "status": "sent", "attempts": 1,
+  "to": ["user@example.com", "team@example.com"], "cc": ["manager@example.com"], "bcc": [],
+  "from": "me@gmail.com", "subject": "Welcome!",
+  "flow": "plain", "template_id": "welcome", "template_ver": 3,
+  "last_smtp_code": 250, "last_error": null, "failed_recipients": null,
+  "idempotency_key": null,
+  "created_at": 1753142400000, "sent_at": 1753142401200, "expires_at": 1763510400000
+}
+```
+
+`to`/`cc`/`bcc` are always arrays. `failed_recipients` is `null` unless the server refused some
+addresses, in which case it is `[{ "addr": "...", "code": 550, "text": "..." }]`. A job belonging
+to another account returns **404** (never 403), so ids are not enumerable.
+
+### `GET /jobs` — history, newest first
+
+Auth required.
+
+| Query param | Notes |
+|---|---|
+| `status` | `queued` \| `sending` \| `sent` \| `failed` \| `dead` |
+| `to` | Match a recipient in the To list |
+| `search` | Substring of To recipients **or** subject (`%`/`_` are treated literally) |
+| `from`, `until` | Epoch ms or ISO-8601, filtering on `created_at` |
+| `limit` | Integer 1–200, default 50 |
+| `cursor` | `next_cursor` from the previous page |
+
+**200**:
+
+```json
+{ "jobs": [ /* same shape as GET /jobs/:id */ ], "next_cursor": "1753142400000.uuid" }
+```
+
+Pagination is keyset-based on `(created_at, id)`, so pages never skip or repeat rows when new
+jobs are queued mid-scan. `next_cursor` is `null` on the last page.
 
 ---
 
@@ -287,8 +443,17 @@ failures (5xx) do not retry. Job status lifecycle: `queued → sending → sent 
 **Simple templated email**
 
 ```
-PUT  /templates/welcome        → version 1
-POST /send                     → { jobId, "queued" }
+PUT  /templates/welcome              → version 1
+POST /templates/welcome/preview      → check the rendered HTML + missing_vars
+POST /send                           → { jobId, "queued" }
+GET  /jobs/{jobId}                   → { status: "sent", last_smtp_code: 250 }
+```
+
+**Edit an existing template**
+
+```
+GET  /templates/welcome?include=html → current source
+PUT  /templates/welcome              → version n+1 (previous versions stay addressable)
 ```
 
 **Email with attachment**
@@ -313,4 +478,12 @@ POST /send  { downloadUrl }    → template renders {{downloadUrl}},
 ```
 POST /send  { to, subject, text: "plain text body" }
 POST /send  { to, subject, html: "<p>html body</p>", attachments: [...] }
+```
+
+**One message to many recipients**
+
+```
+POST /send  { to: ["a@x.com","b@x.com"], cc: ["c@x.com"], bcc: ["d@x.com"], subject, text }
+GET  /jobs/{jobId}   → { status: "sent", failed_recipients: null }
+                       (or [{addr,code}] if the server refused some addresses)
 ```

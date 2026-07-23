@@ -68,7 +68,7 @@ recipients, spoofed `Reply-To`. Classic SMTP injection.
 `subject`. Encode the subject as RFC 2047 if non-ASCII. Enforce that `from` matches the
 account's verified `from_address` — otherwise this is an open spoofing relay.
 
-### C5. Credential oracle + no abuse controls
+### C5. Credential oracle + no abuse controls — RESOLVED
 
 "Forgot token: send SMTP credentials → new token" makes the SMTP credentials the root
 secret and the endpoint an oracle. With no rate limiting, register/forgot can be hammered,
@@ -76,10 +76,15 @@ and a stolen token is an uncapped sending machine (phishing from the victim's ma
 draft lists rate limiting as out of scope; for a service holding real mailbox credentials it
 can't be.
 
-**Fix.** Rate-limit `register`/`forgot`/`send` per IP and per token (Workers Rate Limiting
-binding or a D1/KV counter). Per-token daily send quota. Audit-log every send (already
-captured by the `jobs` table). Verify SMTP credentials with a real `AUTH` probe at register
-time so you never store junk and the oracle returns the same latency regardless.
+**Fix — implemented in `src/lib/ratelimit.ts`.** Two layers, because they answer different
+questions. **Burst**: the Workers Rate Limiting binding (`SEND_LIMITER` 60/min per account,
+`AUTH_LIMITER` 10/min per client IP on `/register` + `/token`). It is per-colo and documented as
+*not* an accounting system, so it can throttle hammering but cannot enforce a quota — and it
+**fails closed**: a missing binding raises `INTERNAL` rather than waving the request through.
+**Quota**: `accounts.daily_quota` (default 500) enforced by an indexed `COUNT` over `jobs` on
+`idx_jobs_account`, checked before any R2 or queue work. Audit-logging was already covered by the
+`jobs` table, now readable via `GET /jobs`. Still open: the register-time SMTP `AUTH` probe
+(`verifySmtp()`).
 
 ---
 
@@ -174,9 +179,18 @@ Client → POST /uploads (permanent, lifecycle TTL) → R2
 Consumer → render template with {{downloadUrl}} → SMTP plain HTML → 'sent'
 ```
 
+### Recipients (multi-recipient send)
+One `/send` is one message to up to 50 combined `to`/`cc`/`bcc` addresses. The envelope
+(`RCPT TO`) is the deduped union of all three; the `To:`/`Cc:` headers carry only the visible
+lists and **no `Bcc:` header is ever emitted** (mime.ts `recipientHeaders`). Delivery is
+best-effort: ≥1 accepted → `sent` with any refusals in `failed_recipients`; all rejected → the
+`envelope()` throw flows through the normal 5xx/transient classifier. Added in
+`migrations/0003_multi_recipient.sql` (`cc_addrs`, `bcc_addrs`, `failed_recipients`).
+
 ### Data model
-See `migrations/0001_init.sql`: `accounts` (encrypted password, hashed token),
-`templates` (versioned, declared/required vars), `jobs` (idempotency + lifecycle + audit).
+See `migrations/0001_init.sql` + `0002`/`0003`: `accounts` (encrypted password, hashed token,
+`daily_quota`), `templates` (versioned, declared/required vars), `jobs` (idempotency + lifecycle +
+audit + recipients).
 
 ### Security model
 AES-256-GCM for stored SMTP passwords; SHA-256-hashed tokens with a display prefix;
@@ -216,12 +230,14 @@ AES-256-GCM for stored SMTP passwords; SHA-256-hashed tokens with a display pref
 5. [x] SMTP client (D2): response-code state machine + streamed attachments — `src/smtp/client.ts`, `src/smtp/mime.ts`, `src/smtp/deliver.ts`.
 6. [x] Consumer: idempotency guard, render, send, error classification, cleanup — `src/index.ts`.
 7. [x] Cleanup cron (`scheduled()`) — R2 lifecycle rules still to add at provision time (README).
-8. Rate limiting + quotas + DLQ alerting. — DLQ configured; limits TODO (C5).
+8. [x] Rate limiting + quotas + DLQ alerting — `src/lib/ratelimit.ts`, `ratelimits` bindings in
+   `wrangler.jsonc`, `accounts.daily_quota` (migration 0002). DLQ configured; depth alerting TODO.
 9. Tests: template engine (verified), SigV4 (cross-checked vs node:crypto), MIME wrap
    (verified). TODO: SMTP state machine vs. mock server, idempotency/replay in vitest.
 
-Status: steps 2–7 implemented. `tsc --noEmit` clean; `wrangler deploy --dry-run` bundles
-(35 KiB) with all bindings + `cloudflare:sockets` resolved. SigV4 signature verified against
-an independent implementation; base64/MIME wrapping verified. Remaining before prod: register-
-time SMTP verification (`verifySmtp()` hook), rate limiting/quotas (C5), R2 bucket CORS +
-lifecycle rules, and the SMTP integration tests.
+Status: steps 2–8 implemented. `tsc --noEmit` clean; `wrangler deploy --dry-run` bundles with all
+bindings + `cloudflare:sockets` resolved. SigV4 signature verified against an independent
+implementation; base64/MIME wrapping verified. Rate limiting, quotas, `GET /jobs`, `GET /health`,
+and `Idempotency-Key` verified end-to-end against `wrangler dev`. Remaining before prod:
+register-time SMTP verification (`verifySmtp()` hook), R2 bucket CORS + lifecycle rules, DLQ-depth
+alerting, and the SMTP integration tests.

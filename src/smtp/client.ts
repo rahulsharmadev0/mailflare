@@ -54,6 +54,17 @@ export interface SmtpResponse {
   text: string;
 }
 
+export interface RejectedRecipient {
+  addr: string;
+  code: number;
+  text: string;
+}
+
+export interface EnvelopeResult {
+  accepted: string[];
+  rejected: RejectedRecipient[];
+}
+
 export class SmtpSession {
   private socket!: Socket;
   private writer!: WritableStreamDefaultWriter<Uint8Array>;
@@ -98,12 +109,27 @@ export class SmtpSession {
     if (r.code !== 235) throw new SmtpError(r.code, `auth failed: ${r.text}`, r.code >= 500);
   }
 
-  async envelope(from: string, to: string): Promise<void> {
+  // MAIL FROM + one RCPT TO per recipient. Best-effort: individual rejections are
+  // collected, not fatal — the caller proceeds to DATA as long as ≥1 was accepted.
+  // Throws only when EVERY recipient is rejected (permanent iff all were 5xx, so a
+  // wholly-bad batch fails fast while a transient 4xx still retries).
+  async envelope(from: string, recipients: string[]): Promise<EnvelopeResult> {
     await this.cmd(`MAIL FROM:<${from}>`, 250);
-    const r = await this.send(`RCPT TO:<${to}>`);
-    if (r.code !== 250 && r.code !== 251) {
-      throw new SmtpError(r.code, `RCPT rejected: ${r.text}`, r.code >= 500);
+
+    const accepted: string[] = [];
+    const rejected: RejectedRecipient[] = [];
+    for (const addr of recipients) {
+      const r = await this.send(`RCPT TO:<${addr}>`);
+      if (r.code === 250 || r.code === 251) accepted.push(addr);
+      else rejected.push({ addr, code: r.code, text: r.text });
     }
+
+    if (accepted.length === 0) {
+      const allPermanent = rejected.every((x) => x.code >= 500);
+      const detail = rejected.map((x) => `${x.addr} (${x.code})`).join(', ');
+      throw new SmtpError(rejected[0]?.code ?? 0, `all recipients rejected: ${detail}`, allPermanent);
+    }
+    return { accepted, rejected };
   }
 
   async dataBegin(): Promise<void> {

@@ -26,6 +26,25 @@
     "crons": ["0 3 * * *"]
   },
 
+  // ── Rate limiting (PLAN.md C5): burst protection only. Per-colo and
+  // deliberately inexact, so the durable daily quota lives in D1 instead
+  // (src/lib/ratelimit.ts). No resource to provision — this is config only;
+  // namespace_id just has to be unique and stable within the Worker.
+  // `period` must be 10 or 60.
+  "ratelimits": [
+    {
+      "name": "SEND_LIMITER",
+      "namespace_id": "1001",
+      "simple": { "limit": 60, "period": 60 }
+    },
+    {
+      // /register + /token are a credential oracle — keyed by client IP.
+      "name": "AUTH_LIMITER",
+      "namespace_id": "1002",
+      "simple": { "limit": 10, "period": 60 }
+    }
+  ],
+
   // ── D1: source of truth (accounts, jobs, templates metadata) ──
   "d1_databases": [
     {

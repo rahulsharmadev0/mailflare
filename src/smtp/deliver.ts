@@ -7,7 +7,7 @@
 // while a follow-up transaction on a live session is ~3.
 
 import type { EmailJob, MessageBody, SmtpConfig } from '../types';
-import { SmtpSession, SmtpError } from './client';
+import { SmtpSession, SmtpError, type RejectedRecipient } from './client';
 import {
   MIME_CRLF as CRLF,
   boundary,
@@ -19,15 +19,33 @@ import {
   type Envelope,
 } from './mime';
 
-// One MAIL FROM -> RCPT TO -> DATA transaction on an open, authenticated session.
+export interface SendResult {
+  code: number;
+  rejected: RejectedRecipient[]; // best-effort: recipients the server refused
+}
+
+// One MAIL FROM -> RCPT TO (per recipient) -> DATA transaction on an open,
+// authenticated session. Envelope recipients are to + cc + bcc (deduped); the
+// visible To:/Cc: headers come only from to/cc — bcc is delivered blind.
 export async function sendOn(
   session: SmtpSession,
   env: Env,
   job: EmailJob,
   body: MessageBody
-): Promise<number> {
-  const envelope: Envelope = { from: job.from, to: job.to, subject: job.subject };
-  await session.envelope(job.from, job.to);
+): Promise<SendResult> {
+  const cc = job.cc ?? [];
+  const bcc = job.bcc ?? [];
+  const envelope: Envelope = {
+    from: job.from,
+    to: job.to.join(', '),
+    subject: job.subject,
+    ...(cc.length ? { cc: cc.join(', ') } : {}),
+  };
+
+  // Dedupe the RCPT set across all three lists (an address in both to and bcc
+  // is delivered once) while the header lists above stay as authored.
+  const rcpts = [...new Set([...job.to, ...cc, ...bcc])];
+  const { rejected } = await session.envelope(job.from, rcpts);
   await session.dataBegin();
 
   if (job.flow === 'inline' && job.attachments?.length) {
@@ -47,7 +65,7 @@ export async function sendOn(
   }
 
   const r = await session.dataEnd();
-  return r.code;
+  return { code: r.code, rejected };
 }
 
 // Single-shot: open a session, send one message, quit.
@@ -56,13 +74,13 @@ export async function deliver(
   cfg: SmtpConfig,
   job: EmailJob,
   body: MessageBody
-): Promise<number> {
+): Promise<SendResult> {
   const session = new SmtpSession(cfg);
   await session.open();
   try {
-    const code = await sendOn(session, env, job, body);
+    const result = await sendOn(session, env, job, body);
     await session.quit();
-    return code;
+    return result;
   } catch (err) {
     await session.close();
     throw err;

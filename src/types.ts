@@ -27,7 +27,9 @@ export interface EmailJob {
   jobId: string; // == D1 jobs.id, used as idempotency key
   accountId: string;
   flow: 'inline' | 'link' | 'plain';
-  to: string;
+  to: string[]; // ≥1 visible recipient (To: header)
+  cc?: string[]; // visible carbon-copy (Cc: header)
+  bcc?: string[]; // blind copy: gets RCPT TO, never a header
   from: string;
   subject: string;
   templateId?: string;
@@ -57,6 +59,7 @@ export interface AccountRow {
   token_hash: string;
   token_prefix: string;
   status: 'active' | 'disabled';
+  daily_quota: number; // durable per-day send cap (PLAN.md C5)
   created_at: number;
   updated_at: number;
 }

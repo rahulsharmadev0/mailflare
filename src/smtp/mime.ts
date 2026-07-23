@@ -35,16 +35,25 @@ export function encodeSubject(s: string): string {
 
 export interface Envelope {
   from: string;
-  to: string;
+  to: string; // To: header value, addresses joined by ", "
+  cc?: string; // Cc: header value; omitted when absent
   subject: string;
+}
+
+// Address (recipient) headers shared by both message shapes. Emits To: and,
+// when present, Cc:. NEVER emits Bcc: — blind recipients are delivered via
+// RCPT TO only; a Bcc: header would leak the blind list to every recipient.
+function recipientHeaders(env: Envelope): string[] {
+  const lines = [`From: ${env.from}`, `To: ${env.to}`];
+  if (env.cc) lines.push(`Cc: ${env.cc}`);
+  return lines;
 }
 
 export function topHeaders(env: Envelope, contentType: string): string {
   const date = new Date().toUTCString();
   const msgId = `<${crypto.randomUUID()}@mailflare>`;
   return [
-    `From: ${env.from}`,
-    `To: ${env.to}`,
+    ...recipientHeaders(env),
     `Subject: ${encodeSubject(env.subject)}`,
     `Date: ${date}`,
     `Message-ID: ${msgId}`,
@@ -88,8 +97,7 @@ export function singlePartMessage(env: Envelope, body: MessageBody): string {
   const date = new Date().toUTCString();
   const msgId = `<${crypto.randomUUID()}@mailflare>`;
   return [
-    `From: ${env.from}`,
-    `To: ${env.to}`,
+    ...recipientHeaders(env),
     `Subject: ${encodeSubject(env.subject)}`,
     `Date: ${date}`,
     `Message-ID: ${msgId}`,

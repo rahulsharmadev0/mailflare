@@ -1,10 +1,9 @@
 // Account lifecycle: register, refresh token (forgot), update creds, delete.
 // SMTP credentials are the root secret; the API token is derived and revocable.
 //
-// SECURITY NOTE (PLAN.md C5): these endpoints are a credential oracle and MUST
-// be rate-limited per IP + identity before production. Optionally verify creds
-// against the live SMTP server at register/update time (needs the SMTP client,
-// build-order step 5) — hooked as verifySmtp() TODO.
+// SECURITY NOTE (PLAN.md C5): these endpoints are a credential oracle, so both
+// are rate-limited per client IP (AUTH_LIMITER). Still open: verifying creds
+// against the live SMTP server at register/update time — hooked as verifySmtp().
 
 import type { AccountRow } from '../types';
 import { ApiError, json, readJson } from '../lib/http';
@@ -17,6 +16,7 @@ import {
 } from '../lib/crypto';
 import { assertEmail, assertHeaderSafe, assertPort } from '../lib/validate';
 import { authenticate } from '../lib/auth';
+import { clientIp, enforceBurst } from '../lib/ratelimit';
 
 // These endpoints are a credential oracle (PLAN.md C5) — compare passwords via
 // hashes in constant time, never with `!==` (length/prefix timing leaks).
@@ -88,6 +88,7 @@ async function findByIdentity(env: Env, host: string, username: string): Promise
 
 // POST /register — new identity only (use /token for existing).
 export async function register(req: Request, env: Env): Promise<Response> {
+  await enforceBurst(env.AUTH_LIMITER, clientIp(req), 'registration');
   const body = await readJson<Record<string, unknown>>(req);
   const c = parseCreds(body);
   if (await findByIdentity(env, c.smtp_host, c.smtp_username)) {
@@ -102,6 +103,7 @@ export async function register(req: Request, env: Env): Promise<Response> {
 // POST /token — forgot-token OR password-changed. Verify against stored password
 // (creds are the root secret), overwrite the record, return a fresh token.
 export async function reissueToken(req: Request, env: Env): Promise<Response> {
+  await enforceBurst(env.AUTH_LIMITER, clientIp(req), 'token');
   const body = await readJson<Record<string, unknown>>(req);
   const c = parseCreds(body);
   const row = await findByIdentity(env, c.smtp_host, c.smtp_username);

@@ -2,11 +2,19 @@
 
 import type { EmailJob, MessageBody, SmtpConfig, AccountRow } from './types';
 import { parseTemplate, renderTemplate, type ParsedTemplate } from './template-engine';
-import { ApiError, fail } from './lib/http';
+import { ApiError, fail, json } from './lib/http';
 import { authenticate } from './lib/auth';
 import { decryptSecret } from './lib/crypto';
 import { register, reissueToken, deleteAccount } from './routes/account';
-import { putTemplate, getTemplate, deleteTemplate } from './routes/templates';
+import {
+  putTemplate,
+  getTemplate,
+  listTemplates,
+  previewTemplate,
+  deleteTemplate,
+} from './routes/templates';
+import { loadTemplateHtml } from './lib/template-store';
+import { getJob, listJobs } from './routes/jobs';
 import { createUploads } from './routes/uploads';
 import { createDownload } from './routes/downloads';
 import { send } from './routes/send';
@@ -14,6 +22,8 @@ import { sendOn } from './smtp/deliver';
 import { SmtpSession, SmtpError } from './smtp/client';
 
 const TEMPLATE_RE = /^\/templates\/([^/]+)$/;
+const TEMPLATE_PREVIEW_RE = /^\/templates\/([^/]+)\/preview$/;
+const JOB_RE = /^\/jobs\/([^/]+)$/;
 
 // wrangler.jsonc max_retries=3 → 4 deliveries total. On the final delivery,
 // retry() routes the message to the DLQ; we mark the job row 'dead' so D1
@@ -38,6 +48,10 @@ async function route(req: Request, env: Env): Promise<Response> {
   const path = url.pathname;
   const method = req.method;
 
+  if (method === 'GET' && path === '/health') {
+    return json({ ok: true, service: 'mailflare', ts: Date.now() });
+  }
+
   if (method === 'POST' && path === '/register') return register(req, env);
   if (method === 'POST' && path === '/token') return reissueToken(req, env);
   if (method === 'DELETE' && path === '/account') return deleteAccount(req, env);
@@ -51,6 +65,26 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
   if (method === 'POST' && path === '/send') {
     return send(req, env, await authenticate(req, env));
+  }
+
+  if (method === 'GET' && path === '/jobs') {
+    return listJobs(req, env, await authenticate(req, env));
+  }
+  const job = JOB_RE.exec(path);
+  if (job && method === 'GET') {
+    const id = decodeURIComponent(job[1]!);
+    return getJob(req, env, await authenticate(req, env), id);
+  }
+
+  if (method === 'GET' && path === '/templates') {
+    return listTemplates(req, env, await authenticate(req, env));
+  }
+
+  // Checked before TEMPLATE_RE, which only matches a single path segment.
+  const preview = TEMPLATE_PREVIEW_RE.exec(path);
+  if (preview && method === 'POST') {
+    const id = decodeURIComponent(preview[1]!);
+    return previewTemplate(req, env, await authenticate(req, env), id);
   }
 
   const tmpl = TEMPLATE_RE.exec(path);
@@ -256,13 +290,15 @@ async function runPool(env: Env, cfg: SmtpConfig, items: Item[]): Promise<void> 
           onSession = 0;
         }
 
-        const code = await sendOn(session, env, job, body);
+        const { code, rejected } = await sendOn(session, env, job, body);
         onSession++;
 
+        // Best-effort: the message went out to everyone the server accepted;
+        // record any refused addresses without failing the job (≥1 delivered).
         await env.DB.prepare(
-          "UPDATE jobs SET status = 'sent', sent_at = ?, last_smtp_code = ? WHERE id = ?"
+          "UPDATE jobs SET status = 'sent', sent_at = ?, last_smtp_code = ?, failed_recipients = ? WHERE id = ?"
         )
-          .bind(Date.now(), code, job.jobId)
+          .bind(Date.now(), code, rejected.length ? JSON.stringify(rejected) : null, job.jobId)
           .run();
         if (job.attachments?.length) {
           await Promise.all(job.attachments.map((a) => env.ATTACHMENTS.delete(a.key)));
@@ -291,21 +327,7 @@ async function loadTemplate(
   id: string,
   version?: number
 ): Promise<ParsedTemplate> {
-  const key = `tmpl:${accountId}:${id}:${version ?? 'latest'}`;
-  let html = await env.TEMPLATES_KV.get(key);
-  if (html == null) {
-    // Fall back to D1 (strongly consistent) and warm the cache.
-    const row = await env.DB.prepare(
-      `SELECT html FROM templates WHERE account_id = ? AND id = ?
-         ${version ? 'AND version = ?' : 'ORDER BY version DESC'} LIMIT 1`
-    )
-      .bind(...(version ? [accountId, id, version] : [accountId, id]))
-      .first<{ html: string }>();
-    if (!row) throw new Error(`template not found: ${key}`);
-    html = row.html;
-    await env.TEMPLATES_KV.put(key, html);
-  }
-  return parseTemplate(html);
+  return parseTemplate(await loadTemplateHtml(env, accountId, id, version));
 }
 
 async function loadSmtpConfig(env: Env, accountId: string): Promise<SmtpConfig> {
