@@ -88,12 +88,12 @@ export class SmtpSession {
       await this.cmd('STARTTLS', 220);
       this.reader.releaseLock();
       this.writer.releaseLock();
-      this.socket = this.socket.startTls();
+      this.socket = this.socket.startTls({ expectedServerHostname: this.cfg.host });
       this.bind();
       await this.cmd('EHLO mailflare', 250);
     }
 
-    await this.authLogin();
+    await this.authenticate();
   }
 
   private bind(): void {
@@ -102,11 +102,25 @@ export class SmtpSession {
     this.buf = '';
   }
 
-  private async authLogin(): Promise<void> {
-    await this.cmd('AUTH LOGIN', 334);
-    await this.cmd(btoa(this.cfg.username), 334);
-    const r = await this.send(btoa(this.cfg.password));
-    if (r.code !== 235) throw new SmtpError(r.code, `auth failed: ${r.text}`, r.code >= 500);
+  private async authenticate(): Promise<void> {
+    // Try AUTH PLAIN first (RFC 4616: \0username\0password).
+    const plainToken = btoa(`\0${this.cfg.username}\0${this.cfg.password}`);
+    const r = await this.send(`AUTH PLAIN ${plainToken}`);
+
+    if (r.code === 235) return;
+
+    // If PLAIN is not supported by the server (504/500/502), fall back to AUTH LOGIN.
+    if (r.code === 504 || r.code === 500 || r.code === 502) {
+      await this.cmd('AUTH LOGIN', 334);
+      await this.cmd(btoa(this.cfg.username), 334);
+      const loginRes = await this.send(btoa(this.cfg.password));
+      if (loginRes.code !== 235) {
+        throw new SmtpError(loginRes.code, `auth failed: ${loginRes.text}`, loginRes.code >= 500);
+      }
+      return;
+    }
+
+    throw new SmtpError(r.code, `auth failed: ${r.text}`, r.code >= 500);
   }
 
   // MAIL FROM + one RCPT TO per recipient. Best-effort: individual rejections are
